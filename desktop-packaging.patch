@@ -1,0 +1,576 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..f9dbeba
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,10 @@
++.venv/
++build/
++dist/
++__pycache__/
++*.pyc
++.pytest_cache/
++.superpowers/
++.DS_Store
++release/
++build-checks/
+diff --git a/desktop_smoke.py b/desktop_smoke.py
+new file mode 100644
+index 0000000..8769514
+--- /dev/null
++++ b/desktop_smoke.py
+@@ -0,0 +1,110 @@
++"""Run explicit offline diagnostics in the same interpreter shipped to users."""
++import json
++import os
++from pathlib import Path
++import platform
++import sys
++import tempfile
++import traceback
++
++
++def run(output_path):
++    report_path = Path(output_path).resolve()
++    report_path.parent.mkdir(parents=True, exist_ok=True)
++    report = {'status': 'failed', 'platform': platform.platform(),
++              'architecture': platform.machine(),
++              'frozen': bool(getattr(sys, 'frozen', False)), 'checks': {}}
++    window = None
++    try:
++        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
++        import numpy as np
++        import pandas as pd
++        from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
++        from PyQt5.QtGui import QPixmap
++        from PyQt5.QtCore import Qt
++        from unittest.mock import patch
++        from gui import resource_path
++        from gui.desktop import configure_application
++        from gui.main_window import MainWindow
++        from core.models import create_model
++        from core.fitting_engine import FittingEngine, FitParams
++        from core.drt import solve_drt
++
++        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
++        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
++        app = QApplication.instance() or QApplication(['EIS diagnostics'])
++        configure_application(app)
++        for name in ('resources/styles.qss', 'docs/document_V1.1.html',
++                     'docs/The Circuit Description Code (CDC) explained.html',
++                     'tests/example1.csv', 'tests/example1.xlsx'):
++            if not Path(resource_path(name)).is_file():
++                raise RuntimeError(f'Missing bundled resource: {name}')
++        if QPixmap(resource_path('piture/universal-type.png')).isNull():
++            raise RuntimeError('Bundled circuit image cannot be decoded')
++        report['checks']['resources'] = 'passed'
++
++        window = MainWindow()
++        window.show()
++        app.processEvents()
++        if window.centralWidget().count() != 4:
++            raise RuntimeError('Main window tabs are incomplete')
++        report['checks']['main_window'] = {'tabs': 4, 'font': app.font().family()}
++
++        # Exercise the real import handler; replace only the file picker/error dialog.
++        def import_error(*args, **kwargs):
++            raise RuntimeError(f'Import dialog error: {args}')
++
++        for sample in ('example1.csv', 'example1.xlsx'):
++            sample_path = resource_path('tests/' + sample)
++            with patch.object(QFileDialog, 'getOpenFileName', return_value=(sample_path, '')), \
++                    patch.object(QMessageBox, 'warning', side_effect=import_error):
++                window.tab_data.import_dock._load_data()
++            data = window.raw_data
++            if data is None or data.shape[1] != 3 or len(data) < 3 or not np.isfinite(data).all():
++                raise RuntimeError(f'Invalid imported sample: {sample}')
++        report['checks']['sample_import'] = {'rows': len(data), 'formats': ['csv', 'xlsx']}
++
++        model = create_model('Z-type', 'open-open', zC_zero=True)
++        model.set_component('zA', 'R1')
++        model.set_component('zB', 'C1')
++        frequencies = np.logspace(3, -1, 30)
++        truth = {'R1_R': 5.0, 'C1_C': 2e-3, 'C1_p': 0.85, 'R0': 1.0, 'L': 0.005}
++        impedance = model.compute_Z(frequencies, truth)
++        params = FitParams(
++            names=list(truth), initial=[4.0, 1.8e-3, 0.8, 0.9, 0.004],
++            lower=[1e-3, 1e-9, 0.1, 1e-4, 1e-6], upper=[100, 1, 1, 10, 1],
++            fixed=[False] * 5,
++        )
++        fitted = FittingEngine(model, frequencies, impedance).run(params)
++        if not fitted.success or not np.isfinite(fitted.z_fit).all() or fitted.stats['r2'] < 0.999:
++            raise RuntimeError('TLM fitting check failed')
++        report['checks']['tlm_fit'] = {'r2': float(fitted.stats['r2'])}
++
++        rc_impedance = 1 + 10 / (1 + 2j * np.pi * frequencies * 0.01)
++        drt = solve_drt(frequencies, rc_impedance, lam=1e-5, n_tau=60, add_capacitance=False)
++        if not np.isfinite(drt['Z_recon']).all() or drt['chi2'] > 0.1:
++            raise RuntimeError('DRT native solver check failed')
++        report['checks']['drt_solver'] = {'chi2': float(drt['chi2'])}
++
++        with tempfile.TemporaryDirectory(prefix='eis-diagnostics-') as temp:
++            table = pd.DataFrame({'f': frequencies, 'real': fitted.z_fit.real, 'imag': fitted.z_fit.imag})
++            excel = Path(temp) / '拟合结果.xlsx'
++            table.to_excel(excel, index=False)
++            restored = pd.read_excel(excel)
++            np.testing.assert_allclose(restored.to_numpy(), table.to_numpy(), rtol=1e-10)
++            report['checks']['xlsx_roundtrip'] = 'passed'
++            png = Path(temp) / 'Nyquist.png'
++            window.tab_data.canvas_raw.fig.savefig(png)
++            if png.stat().st_size < 1000:
++                raise RuntimeError('Plot export is empty')
++            report['checks']['plot_export'] = 'passed'
++        app.processEvents()
++        window.grab().save(str(report_path.with_suffix('.png')))
++        report['status'] = 'passed'
++    except Exception:
++        report['error'] = traceback.format_exc()
++    finally:
++        if window is not None:
++            window.close()
++        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
++    return 0 if report['status'] == 'passed' else 1
+diff --git a/docs/desktop-build.md b/docs/desktop-build.md
+new file mode 100644
+index 0000000..e8e7dc3
+--- /dev/null
++++ b/docs/desktop-build.md
+@@ -0,0 +1,25 @@
++# 从源码构建双平台应用
++
++使用 Python 3.12。macOS 构建目标为 Apple Silicon，Windows 构建目标为 x64；必须分别在对应系统构建。
++
++```bash
++python -m venv .venv
++# Windows: .venv\Scripts\activate
++# macOS: source .venv/bin/activate
++python -m pip install -r requirements-build.txt
++python -m pip check
++python -m pytest -q
++python -m PyInstaller --noconfirm --clean packaging/desktop.spec
++python packaging/check_bundle.py
++python packaging/create_archive.py
++```
++
++输出位于 `release/`。macOS 打包和验收使用真实 `.app`；Windows 验收使用 `.exe` 与完整依赖目录。
++
++## GitHub 云端构建
++
++Fork 到自己的账号后，在 Actions 中选择 **Build desktop applications**，点击 **Run workflow**。工作流在 Windows 和 macOS 两个标准托管运行器分别执行测试与打包。成功后下载对应的 `EIS_Analysis_Tool_V1.1_Windows_x64` 或 `EIS_Analysis_Tool_V1.1_macOS_arm64` Artifact。GitHub 下载的外层 ZIP 中包含程序 ZIP 与校验文件。
++
++工作流只有仓库读取权限，不发布 Release、不修改原作者项目；产物保留 30 天。`diagnostics-*` 包含自检 JSON 与界面截图。若失败，查看失败步骤日志，不能把只完成构建但未通过验收的产物视为验证完成。
++
++旧 `.spec` 文件包含作者的绝对路径，请改用 `packaging/desktop.spec`。
+diff --git a/docs/desktop-usage.md b/docs/desktop-usage.md
+new file mode 100644
+index 0000000..da5cce2
+--- /dev/null
++++ b/docs/desktop-usage.md
+@@ -0,0 +1,35 @@
++# EIS Analysis Tool V1.1 · 桌面版使用说明
++
++本包基于 kongxiuyichuang/EIS-Analysis-Tool_V1.1 的 4db2cd9 源码制作，增加双平台打包、启动适配和自检。原作者与原项目许可证保留。
++
++## macOS
++
++适用 Apple 芯片（M1/M2/M3/M4 等）及 macOS 14 或更高版本，不适用于 Intel Mac。
++
++1. 解压完整 ZIP。
++2. 将 `EIS Analysis Tool.app` 拖进“应用程序”，或在解压目录中双击打开。
++3. 无需安装 Python，可离线分析本地数据。
++
++本版采用本地临时签名，未使用 Apple Developer ID 签名或公证。从网络下载后，macOS 可能要求你在“系统设置 → 隐私与安全性”中确认打开来源可信的应用。不要关闭系统整体安全保护。
++
++## Windows
++
++适用 Windows 10/11 x64。
++
++1. 把 ZIP 完整解压到你可写入的文件夹。
++2. 双击 `EIS_Analysis_Tool_V1.1.exe`。
++3. 必须保留旁边的 `_internal` 文件夹，不要单独复制 EXE，也不要直接在压缩包预览中启动。
++
++无需安装 Python，通常也不需要管理员权限。此包没有商业代码签名；是否允许启动仍取决于电脑的安全策略。
++
++## 第一次使用
++
++在“① 数据”中导入随包“示例数据”中的 `example1.csv` 或 `example1.xlsx`。数据前三列依次为频率（Hz）、阻抗实部、阻抗虚部。按原软件的虚部符号约定导入。其余标签页提供拟合、DRT/DCT/DOP/DDT 和仿真功能。
++
++结果请保存到自己的文档目录。完整数学与功能说明在原项目的 `docs/manual_V1.1.md`。
++
++## 验证范围
++
++构建流程检查原有核心测试，并从独立目录运行打包后的应用，检查四个标签页、资源、CSV/XLSX 导入、TLM 拟合、DRT 二次规划求解、Excel 往返和 PNG 导出。该检查不等于验证所有算法选项或全部实验数据。各平台的实际执行结果见相应构建日志和诊断报告。
++
++GitHub Actions 的下载产物默认保留 30 天，下载到本地保存后不受此期限影响。`.sha256` 文件可用于核对下载完整性。
+diff --git a/docs/superpowers/plans/2026-12-11-desktop-packaging.md b/docs/superpowers/plans/2026-12-11-desktop-packaging.md
+new file mode 100644
+index 0000000..69df995
+--- /dev/null
++++ b/docs/superpowers/plans/2026-12-11-desktop-packaging.md
+@@ -0,0 +1,50 @@
++# Desktop Packaging Implementation Plan
++
++> **For agentic workers:** Use superpowers:executing-plans to implement task-by-task. The user approved the dual-platform design and implementation on 2026-12-11.
++
++**Goal:** Deliver standalone macOS arm64 and Windows x64 applications, requiring no Python installation.
++**Architecture:** Preserve PyQt5 and scientific algorithms. Build macOS locally and Windows using GitHub Actions, with the same portable PyInstaller spec and a packaged smoke-test entry point.
++**Tech Stack:** Python 3.12, PyQt5, PyInstaller, GitHub Actions.
++**Spec:** ../specs/2026-12-11-desktop-design.md
++
++## Global Constraints
++- First release: Windows x64 and macOS Apple Silicon.
++- Retain existing UI and algorithms; only correct launch/packaging compatibility.
++- Include resources, documentation and examples; no paid signing or notarization.
++- Report automated verification separately from manual UI verification.
++
++## Review Focus
++- Launch from a directory unrelated to the installation; resolve bundled assets.
++- Window fits a laptop display; native Chinese UI font is usable.
++- Scientific native libraries work inside the packaged application.
++- Spreadsheet import/export and image rendering work without source checkout.
++- Windows workflow fails on test failures and produces a complete executable folder.
++
++### Task 1: Reproducible environment and baseline
++Files: .gitignore, requirements-desktop.txt, requirements-build.txt.
++- [x] Create isolated Python 3.12 environment and install pinned dependencies.
++- [x] Run existing quick_test.py and test_core.py; preserve logs.
++- [x] Verify native dependencies and dependency consistency.
++
++### Task 2: Portable launch and packaging
++Files: main.py, gui/main_window.py, gui/desktop.py, desktop_smoke.py, tests/test_desktop.py, packaging/desktop.spec.
++Interfaces: gui.desktop.configure_application(app); gui.desktop.initial_window_size(width, height); desktop_smoke.run(output_path).
++- [x] Write tests that fail for missing adaptive sizing and smoke report support. Assert small and large display dimensions stay within available bounds.
++- [x] Implement font selection, adaptive initial size, packaged --smoke-test REPORT entry point.
++- [x] Smoke-test actual MainWindow, assets, sample loading, TLM fit, DRT native solver, XLSX roundtrip and PNG output. Write JSON success or failure and use failing exit code for failure.
++- [ ] Create portable spec collecting resources and native libraries; build an .app on macOS and a directory with .exe on Windows.
++- [ ] Run source tests and packaged smoke test from outside source directory.
++
++### Task 3: Cloud build and deliverables
++Files: .github/workflows/desktop-build.yml, docs/desktop-build.md, outputs deliverables.
++Interfaces: workflow runs packaging/desktop.spec and bundled --smoke-test REPORT.
++- [ ] Add Windows and macOS matrix; install pinned dependencies, test source, build, test bundle, archive complete package and upload artifacts.
++- [ ] Inspect Mac app visually; prepare signed-integrity checksums and Chinese usage instructions.
++- [ ] Place reviewed changes in user's GitHub fork and run Windows build if account permissions allow; otherwise provide exact remaining setup steps and runnable workflow.
++- [ ] Download and verify Windows artifact if build runs; disclose any outstanding checks.
++- [ ] Fresh reviewer examines changes while local artifact validation proceeds; fix significant findings and rerun affected checks.
++
++## Execution decisions
++- Work in the freshly cloned task-only checkout on build/desktop-packages; this already isolates the user's other projects, so no additional worktree is needed.
++- Implement in this task; user approval authorizes proceeding without another plan confirmation.
++- Configuration and simple reversible UI changes are checked through builds and integration tests; avoid tests that merely mirror configuration text.
+diff --git a/docs/superpowers/specs/2026-12-11-desktop-design.md b/docs/superpowers/specs/2026-12-11-desktop-design.md
+new file mode 100644
+index 0000000..8c8d975
+--- /dev/null
++++ b/docs/superpowers/specs/2026-12-11-desktop-design.md
+@@ -0,0 +1,9 @@
++# Approved desktop packaging design
++
++Approved 2026-12-11. Preserve the existing EIS application and algorithms while delivering standalone Windows x64 and macOS Apple Silicon packages. End users should not need Python or install dependencies.
++
++Use existing PyQt5 and PyInstaller. Build macOS locally and Windows on GitHub Actions, avoiding a local Windows VM. Deliver portable archives, a Chinese guide and reproducible build files. Keep bundled resources, examples and original attribution. Correct machine-specific DLL paths, font fallback and initial window sizing.
++
++Validate core tests plus packaged GUI startup, assets, sample data import, TLM fitting, DRT native solver, Excel roundtrip and image export. Distinguish cloud automation from physical-machine interactive acceptance. Commercial signing and Apple notarization are outside this first release; system confirmation may be needed on other computers.
++
++The source repository is read-only to this user; run cloud builds in the user's own fork. Intel Mac is outside the first release. Prefer onedir packaging over a self-extracting single executable for native scientific dependency reliability.
+diff --git a/gui/desktop.py b/gui/desktop.py
+new file mode 100644
+index 0000000..26138b9
+--- /dev/null
++++ b/gui/desktop.py
+@@ -0,0 +1,28 @@
++"""Small platform adaptations shared by normal launch and bundle diagnostics."""
++import sys
++
++
++def initial_window_size(width, height):
++    return min(1600, max(1, width - 40)), min(1000, max(1, height - 60))
++
++
++def configure_application(app):
++    from PyQt5.QtGui import QFont, QFontDatabase
++    import matplotlib
++
++    candidates = (['PingFang SC', 'Heiti SC', 'Microsoft YaHei UI']
++                  if sys.platform == 'darwin'
++                  else ['Microsoft YaHei UI', 'Microsoft YaHei', 'SimHei'])
++    available = set(QFontDatabase().families())
++    family = next((f for f in candidates if f in available), app.font().family())
++    app.setFont(QFont(family, 10))
++    app.setApplicationName('EIS Analysis Tool')
++    app.setApplicationVersion('1.1.1')
++    app.setOrganizationName('EIS Analysis Tool')
++    # Matplotlib does not use Qt's font fallback list.
++    from matplotlib import font_manager
++    plot_fonts = {f.name for f in font_manager.fontManager.ttflist}
++    matplotlib.rcParams['font.sans-serif'] = [
++        f for f in candidates if f in plot_fonts
++    ] + ['DejaVu Sans']
++    matplotlib.rcParams['axes.unicode_minus'] = False
+diff --git a/gui/main_window.py b/gui/main_window.py
+index 0851481..e831ade 100644
+--- a/gui/main_window.py
++++ b/gui/main_window.py
+@@ -4,10 +4,12 @@
+ 
+ import os
+ import numpy as np
+-from PyQt5.QtWidgets import QMainWindow, QTabWidget, QMessageBox
++from PyQt5.QtWidgets import QMainWindow, QTabWidget, QMessageBox, QApplication
+ from PyQt5.QtCore import Qt
++from PyQt5.QtGui import QFontDatabase
+ 
+ from gui import resource_path
++from gui.desktop import initial_window_size
+ from gui.tabs.data_tab import DataTab
+ from gui.tabs.fit_tab import FitTab
+ from gui.tabs.drt_dct_tab import DRTDCTTab
+@@ -18,11 +20,15 @@ class MainWindow(QMainWindow):
+     def __init__(self):
+         super().__init__()
+         self.setWindowTitle("EIS Analysis Tool V1.1 ")
+-        self.resize(2560, 1500)
++        screen = QApplication.primaryScreen()
++        area = screen.availableGeometry() if screen else None
++        self.resize(*initial_window_size(area.width(), area.height()) if area else (1200, 800))
+         style_path = resource_path('resources/styles.qss')
+         if os.path.exists(style_path):
+             with open(style_path, encoding='utf-8') as f:
+-                self.setStyleSheet(f.read())
++                style = f.read().replace('Microsoft YaHei UI', QApplication.font().family())
++                style = style.replace('Consolas', QFontDatabase.systemFont(QFontDatabase.FixedFont).family())
++                self.setStyleSheet(style)
+ 
+         self.raw_data = None
+         self.filtered_data = None
+diff --git a/main.py b/main.py
+index b52fe7d..b0e1295 100644
+--- a/main.py
++++ b/main.py
+@@ -8,6 +8,7 @@ Transmission Line Model - EIS Parameter Identification Tool V2.0
+ import sys
+ import os
+ import warnings
++import argparse
+ warnings.filterwarnings('ignore')
+ 
+ # Must set matplotlib backend before any other imports
+@@ -18,18 +19,28 @@ matplotlib.use('Qt5Agg')
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ 
+ from PyQt5.QtWidgets import QApplication
+-from PyQt5.QtGui import QFont
++from PyQt5.QtCore import Qt
++from gui.desktop import configure_application
+ from gui.main_window import MainWindow
+ 
+ 
+ def main():
+-    app = QApplication(sys.argv)
+-    app.setFont(QFont("Microsoft YaHei UI", 10))
++    parser = argparse.ArgumentParser(description='EIS Analysis Tool')
++    parser.add_argument('--smoke-test', metavar='REPORT', help=argparse.SUPPRESS)
++    args, qt_args = parser.parse_known_args()
++    if args.smoke_test:
++        from desktop_smoke import run
++        return run(args.smoke_test)
++
++    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
++    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
++    app = QApplication([sys.argv[0], *qt_args])
++    configure_application(app)
+ 
+     window = MainWindow()
+     window.show()
+-    sys.exit(app.exec())
++    return app.exec()
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main())
+diff --git a/packaging/check_bundle.py b/packaging/check_bundle.py
+new file mode 100644
+index 0000000..cb614d0
+--- /dev/null
++++ b/packaging/check_bundle.py
+@@ -0,0 +1,17 @@
++"""Execute the actual packaged application away from the source checkout."""
++import json
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++report = root / 'build-checks' / 'bundle-smoke.json'
++exe = (root / 'dist/EIS Analysis Tool.app/Contents/MacOS/EIS_Analysis_Tool_V1.1'
++       if sys.platform == 'darwin'
++       else root / 'dist/EIS_Analysis_Tool_V1.1/EIS_Analysis_Tool_V1.1.exe')
++with tempfile.TemporaryDirectory(prefix='eis-bundle-check-') as cwd:
++    subprocess.run([str(exe), '--smoke-test', str(report)], cwd=cwd, check=True, timeout=180)
++data = json.loads(report.read_text(encoding='utf-8'))
++assert data['status'] == 'passed' and data['frozen'] is True, data
++print(json.dumps(data, ensure_ascii=False, indent=2))
+diff --git a/packaging/create_archive.py b/packaging/create_archive.py
+new file mode 100644
+index 0000000..6eb6a57
+--- /dev/null
++++ b/packaging/create_archive.py
+@@ -0,0 +1,36 @@
++"""Archive complete app plus instructions/examples, preserving macOS symlinks."""
++import hashlib
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++
++root = Path(__file__).resolve().parents[1]
++platform_name = 'macOS_arm64' if sys.platform == 'darwin' else 'Windows_x64'
++name = 'EIS_Analysis_Tool_V1.1_' + platform_name
++stage = root / 'build' / 'release' / name
++if stage.exists():
++    shutil.rmtree(stage)
++stage.mkdir(parents=True)
++if sys.platform == 'darwin':
++    shutil.copytree(root / 'dist/EIS Analysis Tool.app', stage / 'EIS Analysis Tool.app', symlinks=True)
++else:
++    shutil.copytree(root / 'dist/EIS_Analysis_Tool_V1.1', stage, dirs_exist_ok=True)
++shutil.copy2(root / 'docs/desktop-usage.md', stage / '使用说明.md')
++shutil.copy2(root / 'LICENSE', stage / 'LICENSE.txt')
++(stage / '示例数据').mkdir()
++for source in (root / 'tests').iterdir():
++    if source.suffix.lower() in ('.csv', '.xlsx') and not source.name.startswith('output'):
++        shutil.copy2(source, stage / '示例数据' / source.name)
++out = root / 'release'
++out.mkdir(exist_ok=True)
++archive = out / (name + '.zip')
++if archive.exists():
++    archive.unlink()
++if sys.platform == 'darwin':
++    subprocess.run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(stage), str(archive)], check=True)
++else:
++    shutil.make_archive(str(archive.with_suffix('')), 'zip', stage.parent, stage.name)
++digest = hashlib.sha256(archive.read_bytes()).hexdigest()
++archive.with_suffix('.sha256').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
++print(archive)
+diff --git a/packaging/desktop.spec b/packaging/desktop.spec
+new file mode 100644
+index 0000000..1b41c78
+--- /dev/null
++++ b/packaging/desktop.spec
+@@ -0,0 +1,46 @@
++# Portable build: python -m PyInstaller --noconfirm --clean packaging/desktop.spec
++from pathlib import Path
++import sys
++from PyInstaller.utils.hooks import collect_all, copy_metadata
++
++root = Path(SPECPATH).parent
++name = 'EIS_Analysis_Tool_V1.1'
++datas = [(str(root / folder), folder) for folder in ('resources', 'piture', 'QRcode')]
++datas += [(str(p), 'docs') for p in (root / 'docs').iterdir() if p.is_file()]
++datas += [(str(p), 'tests') for p in (root / 'tests').iterdir()
++          if p.suffix.lower() in ('.csv', '.xlsx', '.xls')]
++datas += [(str(root / 'LICENSE'), '.'), (str(root / 'README.md'), '.')]
++cvx_data, cvx_binaries, cvx_hidden = collect_all('cvxopt')
++datas += cvx_data
++for package in ('numpy', 'scipy', 'pandas', 'matplotlib', 'cvxopt', 'PyQt5',
++                'openpyxl', 'xlrd'):
++    datas += copy_metadata(package, recursive=True)
++
++a = Analysis(
++    [str(root / 'main.py')], pathex=[str(root)],
++    binaries=cvx_binaries, datas=datas,
++    hiddenimports=cvx_hidden + ['openpyxl', 'xlrd'],
++    hookspath=[], runtime_hooks=[],
++    hooksconfig={'matplotlib': {'backends': ['Qt5Agg']}},
++    excludes=['PySide6', 'PyQt6', 'tkinter', 'IPython', 'pytest'],
++    noarchive=False,
++)
++pyz = PYZ(a.pure)
++exe = EXE(
++    pyz, a.scripts, [], exclude_binaries=True, name=name,
++    debug=False, strip=False, upx=False, console=False,
++    argv_emulation=False, target_arch=None,
++)
++coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name=name)
++if sys.platform == 'darwin':
++    app = BUNDLE(
++        coll, name='EIS Analysis Tool.app',
++        bundle_identifier='org.sophiaworld.eis-analysis',
++        info_plist={
++            'CFBundleDisplayName': 'EIS Analysis Tool',
++            'CFBundleShortVersionString': '1.1.1',
++            'CFBundleVersion': '1.1.1',
++            'NSHighResolutionCapable': True,
++            'LSMinimumSystemVersion': '14.0',
++        },
++    )
+diff --git a/requirements-build.txt b/requirements-build.txt
+new file mode 100644
+index 0000000..c97bf5c
+--- /dev/null
++++ b/requirements-build.txt
+@@ -0,0 +1,3 @@
++-r requirements-desktop.txt
++pyinstaller==6.22.0
++pytest==8.4.2
+diff --git a/requirements-desktop.txt b/requirements-desktop.txt
+new file mode 100644
+index 0000000..7280ccb
+--- /dev/null
++++ b/requirements-desktop.txt
+@@ -0,0 +1,9 @@
++# Validated desktop runtime: Python 3.12, macOS arm64 and Windows x64.
++numpy==2.2.6
++scipy==1.15.3
++pandas==2.2.3
++matplotlib==3.10.3
++cvxopt==1.3.2
++PyQt5==5.15.11
++openpyxl==3.1.5
++xlrd==2.0.2
+diff --git a/tests/test_desktop.py b/tests/test_desktop.py
+new file mode 100644
+index 0000000..f2216d2
+--- /dev/null
++++ b/tests/test_desktop.py
+@@ -0,0 +1,38 @@
++"""Desktop behavior and end-to-end diagnostics, also run on Windows CI."""
++import importlib.util
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++
++@pytest.mark.parametrize('width,height', [(800, 600), (1440, 900), (3840, 2160)])
++def test_window_size_fits_available_screen(width, height):
++    assert importlib.util.find_spec('gui.desktop'), 'Desktop screen adaptation is missing'
++    from gui.desktop import initial_window_size
++    w, h = initial_window_size(width, height)
++    assert 0 < w <= width - 40
++    assert 0 < h <= height - 60
++    assert w <= 1600 and h <= 1000
++
++
++def test_smoke_command_works_outside_checkout(tmp_path):
++    assert importlib.util.find_spec('desktop_smoke'), 'Packaged diagnostics are missing'
++    report = tmp_path / '中文目录' / 'report.json'
++    result = subprocess.run(
++        [sys.executable, str(ROOT / 'main.py'), '--smoke-test', str(report)],
++        cwd=tmp_path,
++        env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen'},
++        capture_output=True, text=True, timeout=120,
++    )
++    assert result.returncode == 0, result.stdout + result.stderr
++    data = json.loads(report.read_text(encoding='utf-8'))
++    assert data['status'] == 'passed', data
++    assert {'resources', 'main_window', 'sample_import', 'tlm_fit',
++            'drt_solver', 'xlsx_roundtrip', 'plot_export'} <= set(data['checks'])
